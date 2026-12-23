@@ -7,6 +7,12 @@ import crypto from "crypto";
 import Database from "better-sqlite3";
 
 dotenv.config();
+
+// every log line or error detail that could contain the key passes here
+export function maskApiKey(text) {
+  return String(text ?? "").replace(/api_key=[^&]+/g, "api_key=***");
+}
+
 const app = express();
 
 // JSON body parser for POST/DELETE requests
@@ -34,7 +40,7 @@ app.get("/tmdb", async (req, res) => {
     const fullUrl = `https://api.themoviedb.org/3${url}?${searchParams.toString()}`;
     // logs are private, but they get copied into tickets/screenshots all the
     // time, so the key itself is never printed
-    console.log("Full URL:", fullUrl.replace(/api_key=[^&]+/, "api_key=***"));
+    console.log("Full URL:", maskApiKey(fullUrl));
 
     const response = await fetch(fullUrl);
     if (!response.ok) throw new Error(`TMDb API error: ${response.status}`);
@@ -42,8 +48,11 @@ app.get("/tmdb", async (req, res) => {
     const data = await response.json();
     res.json(data);
   } catch (err) {
-    console.error("TMDb Proxy error:", err.message);
-    res.status(500).json({ error: "TMDb proxy failed", details: err.message });
+    // node-fetch embeds the full URL (with the key) into error messages,
+    // so every path that prints or returns err.message is masked too
+    const safeMessage = maskApiKey(err?.message);
+    console.error("TMDb Proxy error:", safeMessage);
+    res.status(500).json({ error: "TMDb proxy failed", details: safeMessage });
   }
 });
 

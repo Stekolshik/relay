@@ -6,7 +6,7 @@ process.env.RATINGS_DB = ":memory:";
 process.env.PORT = "0";
 process.env.TMDB_API_KEY = process.env.TMDB_API_KEY || "test-key";
 
-const { default: app, ready, server } = await import("../server.js");
+const { default: app, ready, server, maskApiKey } = await import("../server.js");
 
 let base = "";
 
@@ -129,4 +129,27 @@ test("concurrent POSTs all survive (no lost updates)", async () => {
 test("/tmdb without url returns 400", async () => {
   const res = await fetch(`${base}/tmdb`);
   assert.equal(res.status, 400);
+});
+
+test("maskApiKey hides the key wherever it appears", () => {
+  const dirty =
+    "request to https://api.themoviedb.org/3/movie/550?api_key=SECRET-VALUE failed";
+  const clean = maskApiKey(dirty);
+  assert.ok(clean.includes("api_key=***"));
+  assert.ok(!clean.includes("SECRET-VALUE"));
+  assert.equal(maskApiKey(undefined), "");
+});
+
+test("/tmdb error details never contain the api_key", async () => {
+  const original = process.env.TMDB_API_KEY;
+  process.env.TMDB_API_KEY = "SECRET-VALUE";
+  try {
+    // offline the request fails with the URL inside the message,
+    // online TMDb answers 401 - either way the key must not leak
+    const res = await fetch(`${base}/tmdb?url=/movie/550`);
+    const body = await res.json();
+    assert.ok(!JSON.stringify(body).includes("SECRET-VALUE"));
+  } finally {
+    process.env.TMDB_API_KEY = original;
+  }
 });
