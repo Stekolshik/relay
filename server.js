@@ -4,11 +4,12 @@ import dotenv from "dotenv";
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
+import Database from "better-sqlite3";
 
 dotenv.config();
 const app = express();
 
-// JSON body parserfor POST/DELETE requests
+// JSON body parser for POST/DELETE requests
 app.use(express.json());
 
 // CORS
@@ -31,7 +32,9 @@ app.get("/tmdb", async (req, res) => {
     searchParams.set("api_key", process.env.TMDB_API_KEY);
 
     const fullUrl = `https://api.themoviedb.org/3${url}?${searchParams.toString()}`;
-    console.log("Full URL:", fullUrl);
+    // logs are private, but they get copied into tickets/screenshots all the
+    // time, so the key itself is never printed
+    console.log("Full URL:", fullUrl.replace(/api_key=[^&]+/, "api_key=***"));
 
     const response = await fetch(fullUrl);
     if (!response.ok) throw new Error(`TMDb API error: ${response.status}`);
@@ -66,26 +69,97 @@ app.get("/image", async (req, res) => {
   }
 });
 
-// ====== Storing ratings ======
-const RATINGS_FILE = path.join(process.cwd(), "ratings.json");
+// ====== Ratings storage (SQLite) ======
+// RATINGS_DB=:memory: (used by tests) keeps everything in RAM
+// and skips the legacy file migration
+const DB_PATH = process.env.RATINGS_DB || "ratings.db";
+const db = new Database(DB_PATH);
+db.pragma("journal_mode = WAL");
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS ratings (
+    user_id     TEXT    NOT NULL,
+    movie_id    INTEGER NOT NULL,
+    user_rating INTEGER NOT NULL,
+    updated_at  TEXT    NOT NULL,
+    PRIMARY KEY (user_id, movie_id)
+  )
+`);
+
+// one-time migration of the legacy ratings.json file into the database
+async function migrateLegacyJson() {
+  if (DB_PATH === ":memory:") return;
+  const legacyFile = path.join(process.cwd(), "ratings.json");
+  try {
+    const raw = await fs.readFile(legacyFile, "utf-8");
+    const data = JSON.parse(raw);
+
+    const insert = db.prepare(
+      `INSERT OR IGNORE INTO ratings (user_id, movie_id, user_rating, updated_at)
+       VALUES (?, ?, ?, ?)`
+    );
+    const now = new Date().toISOString();
+    let rows = 0;
+    db.transaction(() => {
+      for (const [userId, movies] of Object.entries(data)) {
+        for (const [movieId, entry] of Object.entries(movies)) {
+          const rating = entry?.user_rating;
+          if (typeof rating === "number") {
+            insert.run(String(userId), Number(movieId), rating, now);
+            rows++;
+          }
+        }
+      }
+    })();
+
+    await fs.rename(legacyFile, `${legacyFile}.imported`);
+    console.log(`Migrated ${rows} ratings from ratings.json into SQLite`);
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      console.warn("Legacy ratings.json migration skipped:", err.message);
+    }
+  }
+}
+await migrateLegacyJson();
+
+// the only request shape we accept; anything else -> 400
+function parseRatingInput(body = {}) {
+  const { user_id, movie_id, user_rating } = body;
+  if (typeof user_id !== "string" || !user_id.trim() || user_id.length > 64) {
+    return null;
+  }
+  const movieId = Number(movie_id);
+  if (!Number.isInteger(movieId) || movieId <= 0) {
+    return null;
+  }
+  if (user_rating === null || user_rating === undefined) {
+    return { userId: user_id, movieId, rating: null };
+  }
+  const rating = Number(user_rating);
+  if (!Number.isInteger(rating) || rating < 1 || rating > 10) {
+    return null;
+  }
+  return { userId: user_id, movieId, rating };
+}
 
 // Get all user ratings
 app.get("/ratings", async (req, res) => {
   try {
     const { user_id } = req.query;
-    if (!user_id) {
+    if (typeof user_id !== "string" || !user_id.trim() || user_id.length > 64) {
       return res.status(400).json({ error: "Missing user_id" });
     }
 
-    let data = {};
-    try {
-      const raw = await fs.readFile(RATINGS_FILE, "utf-8");
-      data = JSON.parse(raw);
-    } catch {
-      data = {};
+    const rows = db
+      .prepare("SELECT movie_id, user_rating FROM ratings WHERE user_id = ?")
+      .all(String(user_id));
+
+    const data = {};
+    for (const row of rows) {
+      data[row.movie_id] = { user_rating: row.user_rating };
     }
 
-    res.json(data[user_id] || {});
+    res.json(data);
   } catch (err) {
     console.error("Error reading ratings:", err.message);
     res.status(500).json({ error: "Ratings read failed", details: err.message });
@@ -95,30 +169,29 @@ app.get("/ratings", async (req, res) => {
 // Save/update or delete the score
 app.post("/ratings", async (req, res) => {
   try {
-    const { user_id, movie_id, user_rating } = req.body;
-    if (!user_id || !movie_id) {
-      return res.status(400).json({ error: "Missing user_id or movie_id" });
+    const input = parseRatingInput(req.body);
+    if (!input) {
+      return res.status(400).json({
+        error:
+          "Invalid body: user_id (string), movie_id (positive integer), user_rating (integer 1-10 or null)",
+      });
     }
 
-    let data = {};
-    try {
-      const raw = await fs.readFile(RATINGS_FILE, "utf-8");
-      data = JSON.parse(raw);
-    } catch {
-      data = {};
-    }
-
-    if (!data[user_id]) data[user_id] = {};
-
-    if (typeof user_rating === "number") {
-      // save the rating
-      data[user_id][movie_id] = { user_rating };
+    if (input.rating === null) {
+      db.prepare("DELETE FROM ratings WHERE user_id = ? AND movie_id = ?").run(
+        input.userId,
+        input.movieId
+      );
     } else {
-      // delete a rating
-      delete data[user_id][movie_id];
+      db.prepare(
+        `INSERT INTO ratings (user_id, movie_id, user_rating, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, movie_id)
+         DO UPDATE SET user_rating = excluded.user_rating,
+                       updated_at = excluded.updated_at`
+      ).run(input.userId, input.movieId, input.rating, new Date().toISOString());
     }
 
-    await fs.writeFile(RATINGS_FILE, JSON.stringify(data, null, 2));
     res.json({ success: true });
   } catch (err) {
     console.error("Error recording ratings:", err.message);
@@ -129,23 +202,15 @@ app.post("/ratings", async (req, res) => {
 // Delete a score via DELETE
 app.delete("/ratings", async (req, res) => {
   try {
-    const { user_id, movie_id } = req.body;
-    if (!user_id || !movie_id) {
-      return res.status(400).json({ error: "Missing user_id or movie_id" });
+    const input = parseRatingInput(req.body);
+    if (!input) {
+      return res.status(400).json({ error: "Invalid body: need user_id and movie_id" });
     }
 
-    let data = {};
-    try {
-      const raw = await fs.readFile(RATINGS_FILE, "utf-8");
-      data = JSON.parse(raw);
-    } catch {
-      data = {};
-    }
-
-    if (data[user_id] && data[user_id][movie_id]) {
-      delete data[user_id][movie_id];
-      await fs.writeFile(RATINGS_FILE, JSON.stringify(data, null, 2));
-    }
+    db.prepare("DELETE FROM ratings WHERE user_id = ? AND movie_id = ?").run(
+      input.userId,
+      input.movieId
+    );
 
     res.json({ success: true });
   } catch (err) {
@@ -162,8 +227,12 @@ app.get("/new-user", (req, res) => {
 
 // ====== Launch ======
 const PORT = process.env.PORT || 4000;
-app.listen(PORT, () => {
-  console.log(`🔁 TMDb proxy server + ratings launched on the port
- ${PORT}`);
+export const server = app.listen(PORT, () => {
+  console.log(`🔁 TMDb proxy server + ratings (SQLite) launched on port ${PORT}`);
 });
 
+// ready resolves once the port is listening; tests import it
+// instead of guessing a hardcoded port
+export const ready = new Promise((resolve) => server.once("listening", resolve));
+
+export default app;

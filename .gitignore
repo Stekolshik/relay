@@ -1,0 +1,10 @@
+.env
+node_modules/
+
+# local sqlite storage
+*.db
+*.db-wal
+*.db-shm
+
+# legacy json data migrated into sqlite
+ratings.json.imported
