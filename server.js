@@ -4,7 +4,7 @@ import dotenv from "dotenv";
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
-import Database from "better-sqlite3";
+import { createClient } from "@libsql/client";
 
 dotenv.config();
 
@@ -78,14 +78,17 @@ app.get("/image", async (req, res) => {
   }
 });
 
-// ====== Ratings storage (SQLite) ======
-// RATINGS_DB=:memory: (used by tests) keeps everything in RAM
-// and skips the legacy file migration
-const DB_PATH = process.env.RATINGS_DB || "ratings.db";
-const db = new Database(DB_PATH);
-db.pragma("journal_mode = WAL");
+// ====== Ratings storage (libSQL / Turso) ======
+// With TURSO_URL + TURSO_TOKEN set (e.g. on Render) the data lives in Turso
+// and survives container redeploys. Without them the driver falls back to a
+// local SQLite file, so local dev and tests keep working unchanged.
+const DB_URL = process.env.TURSO_URL || "file:ratings.db";
+const db = createClient({
+  url: DB_URL,
+  authToken: process.env.TURSO_TOKEN,
+});
 
-db.exec(`
+await db.execute(`
   CREATE TABLE IF NOT EXISTS ratings (
     user_id     TEXT    NOT NULL,
     movie_id    INTEGER NOT NULL,
@@ -97,32 +100,32 @@ db.exec(`
 
 // one-time migration of the legacy ratings.json file into the database
 async function migrateLegacyJson() {
-  if (DB_PATH === ":memory:") return;
+  if (!DB_URL.startsWith("file:")) return;
   const legacyFile = path.join(process.cwd(), "ratings.json");
   try {
     const raw = await fs.readFile(legacyFile, "utf-8");
     const data = JSON.parse(raw);
 
-    const insert = db.prepare(
-      `INSERT OR IGNORE INTO ratings (user_id, movie_id, user_rating, updated_at)
-       VALUES (?, ?, ?, ?)`
-    );
+    const statements = [];
     const now = new Date().toISOString();
-    let rows = 0;
-    db.transaction(() => {
-      for (const [userId, movies] of Object.entries(data)) {
-        for (const [movieId, entry] of Object.entries(movies)) {
-          const rating = entry?.user_rating;
-          if (typeof rating === "number") {
-            insert.run(String(userId), Number(movieId), rating, now);
-            rows++;
-          }
+    for (const [userId, movies] of Object.entries(data)) {
+      for (const [movieId, entry] of Object.entries(movies)) {
+        const rating = entry?.user_rating;
+        if (typeof rating === "number") {
+          statements.push({
+            sql: `INSERT OR IGNORE INTO ratings (user_id, movie_id, user_rating, updated_at)
+                  VALUES (?, ?, ?, ?)`,
+            args: [String(userId), Number(movieId), rating, now],
+          });
         }
       }
-    })();
+    }
+    if (statements.length) {
+      await db.batch(statements, "write");
+    }
 
     await fs.rename(legacyFile, `${legacyFile}.imported`);
-    console.log(`Migrated ${rows} ratings from ratings.json into SQLite`);
+    console.log(`Migrated ${statements.length} ratings from ratings.json`);
   } catch (err) {
     if (err.code !== "ENOENT") {
       console.warn("Legacy ratings.json migration skipped:", err.message);
@@ -159,12 +162,13 @@ app.get("/ratings", async (req, res) => {
       return res.status(400).json({ error: "Missing user_id" });
     }
 
-    const rows = db
-      .prepare("SELECT movie_id, user_rating FROM ratings WHERE user_id = ?")
-      .all(String(user_id));
+    const rs = await db.execute({
+      sql: "SELECT movie_id, user_rating FROM ratings WHERE user_id = ?",
+      args: [String(user_id)],
+    });
 
     const data = {};
-    for (const row of rows) {
+    for (const row of rs.rows) {
       data[row.movie_id] = { user_rating: row.user_rating };
     }
 
@@ -187,18 +191,19 @@ app.post("/ratings", async (req, res) => {
     }
 
     if (input.rating === null) {
-      db.prepare("DELETE FROM ratings WHERE user_id = ? AND movie_id = ?").run(
-        input.userId,
-        input.movieId
-      );
+      await db.execute({
+        sql: "DELETE FROM ratings WHERE user_id = ? AND movie_id = ?",
+        args: [input.userId, input.movieId],
+      });
     } else {
-      db.prepare(
-        `INSERT INTO ratings (user_id, movie_id, user_rating, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(user_id, movie_id)
-         DO UPDATE SET user_rating = excluded.user_rating,
-                       updated_at = excluded.updated_at`
-      ).run(input.userId, input.movieId, input.rating, new Date().toISOString());
+      await db.execute({
+        sql: `INSERT INTO ratings (user_id, movie_id, user_rating, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(user_id, movie_id)
+              DO UPDATE SET user_rating = excluded.user_rating,
+                            updated_at = excluded.updated_at`,
+        args: [input.userId, input.movieId, input.rating, new Date().toISOString()],
+      });
     }
 
     res.json({ success: true });
@@ -216,10 +221,10 @@ app.delete("/ratings", async (req, res) => {
       return res.status(400).json({ error: "Invalid body: need user_id and movie_id" });
     }
 
-    db.prepare("DELETE FROM ratings WHERE user_id = ? AND movie_id = ?").run(
-      input.userId,
-      input.movieId
-    );
+    await db.execute({
+      sql: "DELETE FROM ratings WHERE user_id = ? AND movie_id = ?",
+      args: [input.userId, input.movieId],
+    });
 
     res.json({ success: true });
   } catch (err) {
@@ -237,7 +242,7 @@ app.get("/new-user", (req, res) => {
 // ====== Launch ======
 const PORT = process.env.PORT || 4000;
 export const server = app.listen(PORT, () => {
-  console.log(`🔁 TMDb proxy server + ratings (SQLite) launched on port ${PORT}`);
+  console.log(`🔁 TMDb proxy server + ratings launched on port ${PORT}`);
 });
 
 // ready resolves once the port is listening; tests import it

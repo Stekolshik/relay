@@ -2,7 +2,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 
 // in-memory database + ephemeral port: no files touched, no port conflicts
-process.env.RATINGS_DB = ":memory:";
+process.env.TURSO_URL = "file::memory:";
 process.env.PORT = "0";
 process.env.TMDB_API_KEY = process.env.TMDB_API_KEY || "test-key";
 
